@@ -1,0 +1,34 @@
+# ROS / colcon build outputs
+build/
+install/
+log/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*~
+
+# Generated results and logs
+*.log
+results/
+output/
+
+# Qiskit cache or temporary files
+.qiskit/
+*.qpy
+
+# OS files
+.DS_Store
+Thumbs.db
