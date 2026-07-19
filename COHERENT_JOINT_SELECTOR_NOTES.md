@@ -20,16 +20,18 @@ coherent joint-data loading
 For each Grover round, the circuit:
 
 1. Places the candidate-index register in uniform superposition.
-2. Coherently loads one local joint offset at a time from the candidate table.
-3. Computes a per-joint squared-distance contribution.
-4. Adds all six contributions into a quantum cost register.
-5. Reversibly compares the candidate cost with the incumbent cost.
-6. Phase-marks candidates whose cost is lower than the incumbent cost.
-7. Uncomputes the comparison, cost, and joint-offset registers.
-8. Applies Grover diffusion and measures a candidate index.
+2. Coherently loads each of the six integer joint-grid indices from the candidate table.
+3. Reversibly subtracts each target and goal joint index.
+4. Squares each signed difference with a reversible quantum multiplier.
+5. Applies the integer weights and accumulates the results in a quantum cost register.
+6. Reversibly compares the candidate cost with the incumbent cost.
+7. Phase-marks candidates whose cost is lower than the incumbent cost.
+8. Uncomputes the comparison, arithmetic, and joint-data registers.
+9. Applies Grover diffusion and measures a candidate index.
 
-No candidate score table and no classical improving-index list are supplied to
-the quantum circuit.
+No candidate score table, partial-cost table, or classical improving-index list
+is supplied to the quantum circuit. The only QROM maps each candidate index to
+the candidate's joint-grid indices.
 
 ## Score used by this selector
 
@@ -49,12 +51,15 @@ Lower cost is better. The matched classical selector can use the same score with
 This preserves the same target-plus-goal intent but is not numerically identical
 to the original Euclidean progress score.
 
-## Why 49 bins still needs only four local data qubits
+## Joint and arithmetic registers
 
-The new experiments use 49 global bins per joint, indexed 0 through 48. The
-candidate generator still uses radius four. Therefore each local joint offset is
-one of nine values, -4 through +4, which fits in four qubits. The six joint
-offsets are loaded and processed sequentially rather than stored simultaneously.
+With 49 bins, each joint-grid index is in 0 through 48 and requires six qubits.
+All six candidate joint indices are loaded coherently and processed sequentially
+through a shared joint register. Each arithmetic pass also uses a sign-capable
+difference register, a double-width square register, and the shared cost register.
+The sequential layout keeps the complete 49-bin JACO circuit within Aer's
+63-qubit MPS limit while subtraction and squaring still happen inside the circuit
+instead of being replaced by classically generated contribution lookups.
 
 ## Candidate counts
 

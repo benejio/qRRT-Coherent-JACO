@@ -49,7 +49,12 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=4)
     parser.add_argument("--simulator-method", type=str, default="matrix_product_state")
     parser.add_argument("--optimization-level", type=int, choices=[0, 1, 2, 3], default=0)
-    parser.add_argument("--quantization-shift-bits", type=int, default=0)
+    parser.add_argument(
+        "--quantization-shift-bits",
+        type=int,
+        default=0,
+        help="Must be zero for the full reversible-arithmetic selector.",
+    )
     parser.add_argument("--mps-threads", type=int, default=1)
     parser.add_argument(
         "--build-only",
@@ -99,7 +104,9 @@ def main() -> None:
     print(f"circuit qubits:          {circuit.num_qubits}")
     print(f"logical depth:           {circuit.depth()}")
     print(f"index bits:              {metadata['index_bits']}")
-    print(f"offset bits:             {metadata['offset_bits']}")
+    print(f"joint-value bits:        {metadata['joint_value_bits']}")
+    print(f"difference bits:         {metadata['difference_bits']}")
+    print(f"square bits:             {metadata['square_bits']}")
     print(f"cost bits:               {metadata['cost_bits']}")
     print(f"quantization shift:      {metadata['quantization_shift_bits']}")
 

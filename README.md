@@ -728,10 +728,17 @@ A new Aer-only selector is available:
 --quantum-selector coherent-joint-score
 ```
 
-This selector coherently loads local joint offsets, accumulates a squared-distance
-cost inside the circuit, compares that cost with the incumbent, phase-marks lower-cost
-candidates, uncomputes the work registers, and applies Grover diffusion. It does not
-receive a classical candidate-score table or improving-index list.
+This selector coherently loads every candidate's integer joint-grid indices, one
+joint at a time through a shared register. It then performs reversible
+subtraction, signed-difference squaring, weighting, and
+cost accumulation inside the circuit. It compares the computed cost with the
+incumbent threshold, phase-marks lower-cost candidates, uncomputes all joint and
+arithmetic work registers, and applies Grover diffusion. It does not receive a
+classical candidate-score table, partial-cost table, or improving-index list.
+
+The only QROM table maps a candidate index to the joint-grid indices of the
+already collision-filtered candidate. Candidate generation and MoveIt state and
+edge collision checking remain classical.
 
 The coherent score is
 

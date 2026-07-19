@@ -3,13 +3,14 @@ coherent_joint_score_selector.py
 
 Experimental coherent joint-data selector for grid qRRT.
 
-The circuit does not receive classically computed candidate scores or a list of
-improving candidate indices. Instead it performs the following reversible work:
+The circuit does not receive classically computed candidate scores, partial
+cost tables, or a list of improving candidate indices. Instead it performs the
+following reversible work:
 
-    |candidate index>|0> -> |candidate index>|local joint offsets>
-    -> |candidate index>|local joint offsets>|integer cost>
+    |candidate index>|0> -> |candidate index>|joint-grid indices>
+    -> |candidate index>|joint-grid indices>|integer cost>
     -> phase mark if cost(candidate) < cost(incumbent)
-    -> uncompute the cost and joint-offset data
+    -> uncompute the cost and joint-grid data
     -> Grover diffusion on the candidate-index register
 
 Candidate generation and MoveIt collision/edge filtering remain classical.
@@ -21,11 +22,11 @@ Lower cost is better. This removes square-root circuits while retaining the
 same target-plus-goal intent as the original Euclidean progress score. The
 classical matched selector can use the same score mode for a fair comparison.
 
-The local radius-four neighborhood is encoded through per-joint offsets. With
-radius four, every joint offset lies in {-4,...,+4}, so only four data qubits
-are needed for one joint even when the global grid has 49 bins per joint. The
-six joints are loaded and processed sequentially to keep the live qubit count
-smaller.
+All candidate joint-grid indices are loaded coherently through explicit QROM.
+For every joint and each target (q_rand and q_goal), the circuit subtracts the
+known target index, squares the signed two's-complement difference with a
+reversible quantum multiplier, and accumulates the weighted square into the
+cost register. The arithmetic is then uncomputed before Grover diffusion.
 """
 
 from __future__ import annotations
@@ -36,7 +37,6 @@ from typing import Sequence
 
 import numpy as np
 from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister, transpile
-from qiskit.circuit.library import IntegerComparator
 from qiskit.synthesis import synth_qft_full
 from qiskit_aer import AerSimulator
 
@@ -52,7 +52,9 @@ class CoherentJointRoundResult:
     n_qubits: int
     logical_depth: int
     transpiled_depth: int
-    offset_bits: int
+    joint_value_bits: int
+    difference_bits: int
+    square_bits: int
     cost_bits: int
     usable_shots: int
     padding_shots: int
@@ -213,6 +215,140 @@ def _apply_fourier_register_add(
             )
 
 
+def _apply_fourier_constant_add(
+    circuit: QuantumCircuit,
+    value: int,
+    sum_qubits: Sequence,
+) -> None:
+    """Add a classical integer to a register already in the QFT basis."""
+    sum_qubits = list(sum_qubits)
+    modulus = 1 << len(sum_qubits)
+    encoded = int(value) % modulus
+
+    for source_bit in range(len(sum_qubits)):
+        if ((encoded >> source_bit) & 1) == 0:
+            continue
+        for offset in range(len(sum_qubits) - source_bit):
+            circuit.p(
+                math.pi / (2**offset),
+                sum_qubits[source_bit + offset],
+            )
+
+
+def _apply_fourier_scaled_register_add(
+    circuit: QuantumCircuit,
+    addend_qubits: Sequence,
+    sum_qubits: Sequence,
+    scale: int,
+) -> None:
+    """Add scale times an integer register into a QFT-basis sum register."""
+    addend_qubits = list(addend_qubits)
+    sum_qubits = list(sum_qubits)
+    scale = int(scale)
+    if scale < 0:
+        raise ValueError("scale must be nonnegative")
+
+    for source_bit in range(min(len(addend_qubits), len(sum_qubits))):
+        for offset in range(len(sum_qubits) - source_bit):
+            circuit.cp(
+                scale * math.pi / (2**offset),
+                addend_qubits[source_bit],
+                sum_qubits[source_bit + offset],
+            )
+
+
+def _build_difference_circuit(
+    joint_value_bits: int,
+    difference_bits: int,
+    reference_value: int,
+) -> QuantumCircuit:
+    """Build |x>|0> -> |x>|x-reference> using two's-complement arithmetic."""
+    joint_value = QuantumRegister(joint_value_bits, "joint_value")
+    difference = QuantumRegister(difference_bits, "difference")
+    circuit = QuantumCircuit(joint_value, difference, name="compute_difference")
+
+    circuit.append(
+        synth_qft_full(difference_bits, do_swaps=False).to_gate(label="QFT"),
+        difference,
+    )
+    _apply_fourier_register_add(circuit, joint_value, difference)
+    _apply_fourier_constant_add(circuit, -int(reference_value), difference)
+    circuit.append(
+        synth_qft_full(
+            difference_bits,
+            do_swaps=False,
+            inverse=True,
+        ).to_gate(label="IQFT"),
+        difference,
+    )
+    return circuit
+
+
+def _build_signed_square_circuit(difference_bits: int) -> QuantumCircuit:
+    """Build reversible two's-complement squaring into a clean square register.
+
+    Multiplication is performed modulo 2^(2*difference_bits). For the bounded
+    signed differences used here, the modular result is the exact nonnegative
+    square.
+    """
+    difference = QuantumRegister(difference_bits, "difference")
+    square = QuantumRegister(2 * difference_bits, "square")
+    circuit = QuantumCircuit(difference, square, name="compute_square")
+
+    circuit.append(
+        synth_qft_full(len(square), do_swaps=False).to_gate(label="QFT"),
+        square,
+    )
+    for right_bit, right_qubit in enumerate(difference):
+        for left_bit, left_qubit in enumerate(difference):
+            destination_bit = right_bit + left_bit
+            for offset in range(len(square) - destination_bit):
+                angle = math.pi / (2**offset)
+                if right_bit == left_bit:
+                    circuit.cp(
+                        angle,
+                        right_qubit,
+                        square[destination_bit + offset],
+                    )
+                else:
+                    circuit.mcp(
+                        angle,
+                        [right_qubit, left_qubit],
+                        square[destination_bit + offset],
+                    )
+
+    # The operations above form the unsigned square u^2. Convert it to the
+    # two's-complement signed square modulo 2^(2n):
+    #   u^2 - 2*sign(u)*2^n*u.
+    # The omitted sign(u)*2^(2n) term is zero in this register width.
+    sign = difference[-1]
+    for source_bit, source_qubit in enumerate(difference):
+        destination_bit = difference_bits + source_bit
+        for offset in range(len(square) - destination_bit):
+            angle = -2.0 * math.pi / (2**offset)
+            if source_bit == difference_bits - 1:
+                circuit.cp(
+                    angle,
+                    sign,
+                    square[destination_bit + offset],
+                )
+            else:
+                circuit.mcp(
+                    angle,
+                    [sign, source_qubit],
+                    square[destination_bit + offset],
+                )
+    circuit.append(
+        synth_qft_full(
+            len(square),
+            do_swaps=False,
+            inverse=True,
+        ).to_gate(label="IQFT"),
+        square,
+    )
+    return circuit
+
+
 def _apply_index_diffusion(circuit: QuantumCircuit, index_qubits: Sequence) -> None:
     """Apply standard Grover diffusion to the candidate-index register."""
     index_qubits = list(index_qubits)
@@ -250,12 +386,14 @@ def _build_cost_compute_circuit(
     target_weight: int,
     goal_weight: int,
     quantization_shift_bits: int,
-) -> tuple[QuantumCircuit, int, int, int, list[int]]:
-    """Build reversible joint-offset loading and squared-cost accumulation."""
+) -> tuple[QuantumCircuit, int, int, int, int]:
+    """Build full reversible joint loading and squared-distance arithmetic."""
     if candidate_radius < 0:
         raise ValueError("candidate_radius must be nonnegative")
-    if quantization_shift_bits < 0:
-        raise ValueError("quantization_shift_bits must be nonnegative")
+    if quantization_shift_bits != 0:
+        raise ValueError(
+            "Full coherent arithmetic requires quantization_shift_bits=0"
+        )
 
     dof = len(near_idx)
     if dof < 1:
@@ -264,62 +402,53 @@ def _build_cost_compute_circuit(
         if len(candidate) != dof:
             raise ValueError("All candidates must have the same dimension as near_idx")
 
-    n_index = _num_qubits_for_values(len(padded_candidates))
-    offset_bits = _num_qubits_for_values(2 * candidate_radius + 1)
-
-    offset_codes_by_joint: list[list[int]] = []
-    contribution_tables: list[list[int]] = []
-    per_joint_bases: list[int] = []
-    max_shifted_cost = 0
+    joint_tables: list[list[int]] = [[] for _ in range(dof)]
+    maximum_joint_index = max(
+        max(int(value) for candidate in padded_candidates for value in candidate),
+        max(int(value) for value in target_idx),
+        max(int(value) for value in goal_idx),
+        max(int(value) for value in near_idx),
+    )
 
     for joint_number in range(dof):
-        codes = []
         for candidate in padded_candidates:
-            offset = int(candidate[joint_number]) - int(near_idx[joint_number])
+            joint_value = int(candidate[joint_number])
+            offset = joint_value - int(near_idx[joint_number])
             if offset < -candidate_radius or offset > candidate_radius:
                 raise ValueError(
                     "Candidate lies outside the configured local radius: "
                     f"joint {joint_number}, offset {offset}, radius {candidate_radius}"
                 )
-            codes.append(offset + candidate_radius)
-        offset_codes_by_joint.append(codes)
+            joint_tables[joint_number].append(joint_value)
 
-        unique_codes = sorted(set(codes))
-        raw_contributions: dict[int, int] = {}
-        for code in unique_codes:
-            absolute_joint_index = int(near_idx[joint_number]) + code - candidate_radius
-            raw_contributions[code] = (
-                int(target_weight)
-                * (absolute_joint_index - int(target_idx[joint_number])) ** 2
-                + int(goal_weight)
-                * (absolute_joint_index - int(goal_idx[joint_number])) ** 2
-            )
+    n_index = _num_qubits_for_values(len(padded_candidates))
+    joint_value_bits = _num_qubits_for_values(maximum_joint_index + 1)
+    difference_bits = joint_value_bits + 1
+    square_bits = 2 * difference_bits
 
-        base = min(raw_contributions.values())
-        per_joint_bases.append(base)
-
-        table = [0] * (1 << offset_bits)
-        for code, raw in raw_contributions.items():
-            shifted = (int(raw) - int(base)) >> quantization_shift_bits
-            table[code] = int(shifted)
-
-        contribution_tables.append(table)
-        max_shifted_cost += max(table)
-
-    cost_bits = _num_qubits_for_values(max_shifted_cost + 1)
-    n_work = max(n_index, offset_bits) - 1
+    maximum_cost = (
+        dof
+        * (int(target_weight) + int(goal_weight))
+        * maximum_joint_index**2
+    )
+    # One extra high bit is reserved as the sign bit for reversible threshold
+    # subtraction during phase marking.
+    cost_bits = _num_qubits_for_values(maximum_cost + 1) + 1
+    n_work = max(1, max(n_index, joint_value_bits) - 1)
 
     index = QuantumRegister(n_index, "index")
     qrom_work = QuantumRegister(n_work, "qrom_work")
-    joint_offset = QuantumRegister(offset_bits, "joint_offset")
-    contribution = QuantumRegister(cost_bits, "contribution")
+    joint_value = QuantumRegister(joint_value_bits, "joint_value")
+    difference = QuantumRegister(difference_bits, "difference")
+    square = QuantumRegister(square_bits, "square")
     cost = QuantumRegister(cost_bits, "cost")
 
     circuit = QuantumCircuit(
         index,
         qrom_work,
-        joint_offset,
-        contribution,
+        joint_value,
+        difference,
+        square,
         cost,
         name="compute_joint_cost",
     )
@@ -329,43 +458,77 @@ def _build_cost_compute_circuit(
         cost,
     )
 
-    for joint_number in range(dof):
-        _apply_qrom_xor(
-            circuit,
-            address_qubits=index,
-            value_qubits=joint_offset,
-            values=offset_codes_by_joint[joint_number],
-            work_qubits=qrom_work,
-        )
-        _apply_qrom_xor(
-            circuit,
-            address_qubits=joint_offset,
-            value_qubits=contribution,
-            values=contribution_tables[joint_number],
-            work_qubits=qrom_work,
-        )
-        _apply_fourier_register_add(circuit, contribution, cost)
-        _apply_qrom_xor(
-            circuit,
-            address_qubits=joint_offset,
-            value_qubits=contribution,
-            values=contribution_tables[joint_number],
-            work_qubits=qrom_work,
-        )
-        _apply_qrom_xor(
-            circuit,
-            address_qubits=index,
-            value_qubits=joint_offset,
-            values=offset_codes_by_joint[joint_number],
-            work_qubits=qrom_work,
-        )
+    square_compute = _build_signed_square_circuit(difference_bits)
+    references = (
+        (target_idx, int(target_weight), "target"),
+        (goal_idx, int(goal_weight), "goal"),
+    )
+
+    for reference, weight, label in references:
+        if weight == 0:
+            continue
+        for joint_number in range(dof):
+            # QROM performs only candidate-index-to-joint-data loading. No
+            # score or partial-cost values are stored in lookup tables.
+            _apply_qrom_xor(
+                circuit,
+                address_qubits=index,
+                value_qubits=joint_value,
+                values=joint_tables[joint_number],
+                work_qubits=qrom_work,
+            )
+            difference_compute = _build_difference_circuit(
+                joint_value_bits=joint_value_bits,
+                difference_bits=difference_bits,
+                reference_value=int(reference[joint_number]),
+            )
+            difference_compute.name = f"{label}_difference_j{joint_number}"
+            difference_qubits = list(joint_value) + list(difference)
+            circuit.compose(
+                difference_compute,
+                difference_qubits,
+                inplace=True,
+            )
+
+            square_qubits = list(difference) + list(square)
+            circuit.compose(square_compute, square_qubits, inplace=True)
+            _apply_fourier_scaled_register_add(
+                circuit,
+                addend_qubits=square,
+                sum_qubits=cost,
+                scale=weight,
+            )
+            circuit.compose(
+                square_compute.inverse(),
+                square_qubits,
+                inplace=True,
+            )
+            circuit.compose(
+                difference_compute.inverse(),
+                difference_qubits,
+                inplace=True,
+            )
+
+            _apply_qrom_xor(
+                circuit,
+                address_qubits=index,
+                value_qubits=joint_value,
+                values=joint_tables[joint_number],
+                work_qubits=qrom_work,
+            )
 
     circuit.append(
         synth_qft_full(cost_bits, do_swaps=False, inverse=True).to_gate(label="IQFT"),
         cost,
     )
 
-    return circuit, offset_bits, cost_bits, sum(per_joint_bases), per_joint_bases
+    return (
+        circuit,
+        joint_value_bits,
+        difference_bits,
+        square_bits,
+        cost_bits,
+    )
 
 
 def build_coherent_joint_score_circuit(
@@ -378,6 +541,7 @@ def build_coherent_joint_score_circuit(
     candidate_radius: int = 4,
     target_weight: float = 1.0,
     goal_weight: float = 1.0,
+    score_margin: float = 0.0,
     quantization_shift_bits: int = 0,
 ) -> tuple[QuantumCircuit, dict[str, int]]:
     """Build the measured coherent joint-score Grover circuit."""
@@ -398,7 +562,13 @@ def build_coherent_joint_score_circuit(
     padded_candidates = [tuple(int(x) for x in c) for c in candidates]
     padded_candidates.extend([incumbent] * (padded_size - n_states))
 
-    compute, offset_bits, cost_bits, base_total, per_joint_bases = (
+    (
+        compute,
+        joint_value_bits,
+        difference_bits,
+        square_bits,
+        cost_bits,
+    ) = (
         _build_cost_compute_circuit(
             padded_candidates=padded_candidates,
             near_idx=near_idx,
@@ -411,72 +581,69 @@ def build_coherent_joint_score_circuit(
         )
     )
 
-    incumbent_shifted_cost = 0
-    for joint_number in range(len(near_idx)):
-        raw = (
-            target_weight_int
-            * (int(incumbent[joint_number]) - int(target_idx[joint_number])) ** 2
-            + goal_weight_int
-            * (int(incumbent[joint_number]) - int(goal_idx[joint_number])) ** 2
-        )
-        incumbent_shifted_cost += (
-            int(raw) - int(per_joint_bases[joint_number])
-        ) >> quantization_shift_bits
+    incumbent_cost = coherent_squared_distance_cost(
+        incumbent,
+        target_idx,
+        goal_idx,
+        target_weight=target_weight_int,
+        goal_weight=goal_weight_int,
+    )
+    comparison_threshold = max(
+        0,
+        int(incumbent_cost) - int(math.floor(max(0.0, float(score_margin)))),
+    )
 
     index = QuantumRegister(n_index, "index")
-    qrom_work = QuantumRegister(max(n_index, offset_bits) - 1, "qrom_work")
-    joint_offset = QuantumRegister(offset_bits, "joint_offset")
-    contribution = QuantumRegister(cost_bits, "contribution")
+    qrom_work = QuantumRegister(
+        max(1, max(n_index, joint_value_bits) - 1),
+        "qrom_work",
+    )
+    joint_value = QuantumRegister(joint_value_bits, "joint_value")
+    difference = QuantumRegister(difference_bits, "difference")
+    square = QuantumRegister(square_bits, "square")
     cost = QuantumRegister(cost_bits, "cost")
-    phase_flag = QuantumRegister(1, "phase")
-
-    comparator = IntegerComparator(
-        num_state_qubits=cost_bits,
-        value=int(incumbent_shifted_cost),
-        geq=True,
-    )
-    comparator_ancilla = (
-        QuantumRegister(comparator.num_ancillas, "cmp_anc")
-        if comparator.num_ancillas > 0
-        else None
-    )
     measured_index = ClassicalRegister(n_index, "meas_index")
 
     circuit_registers = [
         index,
         qrom_work,
-        joint_offset,
-        contribution,
+        joint_value,
+        difference,
+        square,
         cost,
-        phase_flag,
+        measured_index,
     ]
-    if comparator_ancilla is not None:
-        circuit_registers.append(comparator_ancilla)
-    circuit_registers.append(measured_index)
     circuit = QuantumCircuit(*circuit_registers)
     circuit.h(index)
 
     compute_qubits = (
         list(index)
         + list(qrom_work)
-        + list(joint_offset)
-        + list(contribution)
+        + list(joint_value)
+        + list(difference)
+        + list(square)
         + list(cost)
     )
-    comparator_qubits = list(cost) + list(phase_flag)
-    if comparator_ancilla is not None:
-        comparator_qubits += list(comparator_ancilla)
+
+    # Reversibly subtract the incumbent threshold. Because cost has one spare
+    # high bit, cost < threshold is represented by a one in that sign bit.
+    compare = QuantumCircuit(cost, name="compare_with_incumbent")
+    compare.append(
+        synth_qft_full(cost_bits, do_swaps=False).to_gate(label="QFT"),
+        cost,
+    )
+    _apply_fourier_constant_add(compare, -comparison_threshold, cost)
+    compare.append(
+        synth_qft_full(cost_bits, do_swaps=False, inverse=True).to_gate(label="IQFT"),
+        cost,
+    )
 
     for _ in range(n_iters):
         circuit.compose(compute, compute_qubits, inplace=True)
 
-        # Comparator flag is one for cost >= incumbent. Phase-mark the opposite
-        # condition, cost < incumbent, by applying a Z phase to flag == 0.
-        circuit.compose(comparator, comparator_qubits, inplace=True)
-        circuit.x(phase_flag[0])
-        circuit.z(phase_flag[0])
-        circuit.x(phase_flag[0])
-        circuit.compose(comparator.inverse(), comparator_qubits, inplace=True)
+        circuit.compose(compare, cost, inplace=True)
+        circuit.z(cost[-1])
+        circuit.compose(compare.inverse(), cost, inplace=True)
 
         circuit.compose(compute.inverse(), compute_qubits, inplace=True)
         _apply_index_diffusion(circuit, index)
@@ -487,10 +654,12 @@ def build_coherent_joint_score_circuit(
         "n_candidates": int(n_states),
         "padded_basis_size": int(padded_size),
         "index_bits": int(n_index),
-        "offset_bits": int(offset_bits),
+        "joint_value_bits": int(joint_value_bits),
+        "difference_bits": int(difference_bits),
+        "square_bits": int(square_bits),
         "cost_bits": int(cost_bits),
-        "incumbent_shifted_cost": int(incumbent_shifted_cost),
-        "cost_base_total": int(base_total),
+        "incumbent_cost": int(incumbent_cost),
+        "comparison_threshold": int(comparison_threshold),
         "quantization_shift_bits": int(quantization_shift_bits),
     }
     return circuit, metadata
@@ -507,6 +676,7 @@ def coherent_joint_score_weights(
     candidate_radius: int = 4,
     target_weight: float = 1.0,
     goal_weight: float = 1.0,
+    score_margin: float = 0.0,
     quantization_shift_bits: int = 0,
     seed_simulator: int | None = None,
     simulator_method: str = "matrix_product_state",
@@ -531,6 +701,7 @@ def coherent_joint_score_weights(
         candidate_radius=candidate_radius,
         target_weight=target_weight,
         goal_weight=goal_weight,
+        score_margin=score_margin,
         quantization_shift_bits=quantization_shift_bits,
     )
 
@@ -582,7 +753,9 @@ def coherent_joint_score_weights(
         n_qubits=int(circuit.num_qubits),
         logical_depth=int(circuit.depth()),
         transpiled_depth=int(compiled.depth()),
-        offset_bits=int(metadata["offset_bits"]),
+        joint_value_bits=int(metadata["joint_value_bits"]),
+        difference_bits=int(metadata["difference_bits"]),
+        square_bits=int(metadata["square_bits"]),
         cost_bits=int(metadata["cost_bits"]),
         usable_shots=int(usable_shots),
         padding_shots=int(padding_shots),
@@ -623,10 +796,9 @@ def coherent_joint_select_grid_candidate(
             f"Received {len(candidates)} candidates, exceeding the coherent "
             f"joint selector limit of {max_candidates}"
         )
-    if quantization_shift_bits != 0 and score_margin != 0.0:
+    if quantization_shift_bits != 0:
         raise ValueError(
-            "Use score_margin=0 when quantization_shift_bits is nonzero; "
-            "the quantized cost unit differs from the exact cost unit."
+            "Full coherent arithmetic requires quantization_shift_bits=0"
         )
 
     target_weight_int = _validate_integer_weight(target_weight, "target_weight")
@@ -658,7 +830,7 @@ def coherent_joint_select_grid_candidate(
     nonimproving_proposals = 0
     cost_bits_max = 0
 
-    integer_margin = int(math.ceil(max(0.0, float(score_margin))))
+    required_cost_drop = int(math.floor(max(0.0, float(score_margin)))) + 1
 
     for _ in range(best_rounds):
         simulator_seed = int(rng.integers(0, np.iinfo(np.uint32).max))
@@ -673,6 +845,7 @@ def coherent_joint_select_grid_candidate(
             candidate_radius=candidate_radius,
             target_weight=target_weight_int,
             goal_weight=goal_weight_int,
+            score_margin=score_margin,
             quantization_shift_bits=quantization_shift_bits,
             seed_simulator=simulator_seed,
             simulator_method=simulator_method,
@@ -701,7 +874,7 @@ def coherent_joint_select_grid_candidate(
             goal_weight=goal_weight_int,
         )
 
-        if proposal_cost < incumbent_cost - integer_margin:
+        if proposal_cost <= incumbent_cost - required_cost_drop:
             incumbent_pos = proposal_pos
             incumbent_cost = proposal_cost
             improved = True

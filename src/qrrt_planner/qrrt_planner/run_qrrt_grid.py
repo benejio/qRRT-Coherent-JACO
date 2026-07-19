@@ -212,8 +212,7 @@ def main():
         type=int,
         default=0,
         help=(
-            "Right-shift per-joint squared-cost differences before quantum "
-            "accumulation. Zero is exact; larger values reduce circuit width."
+            "Must be zero for coherent-joint-score full reversible arithmetic."
         ),
     )
     parser.add_argument(

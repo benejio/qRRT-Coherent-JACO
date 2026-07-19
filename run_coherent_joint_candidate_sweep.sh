@@ -18,7 +18,6 @@ MAX_ITERS="${MAX_ITERS:-10000}"
 GOAL_RADIUS_IDX="${GOAL_RADIUS_IDX:-3}"
 QUANTUM_SHOTS="${QUANTUM_SHOTS:-128}"
 BEST_ROUNDS="${BEST_ROUNDS:-3}"
-QUANTIZATION_SHIFT_BITS="${QUANTIZATION_SHIFT_BITS:-0}"
 MPS_THREADS="${MPS_THREADS:-1}"
 RUN_TIMEOUT="${RUN_TIMEOUT:-2h}"
 OUTDIR="${OUTDIR:-$HOME/ws_3dof/results/coherent_joint_bins49}"
@@ -121,7 +120,7 @@ for scene in $SCENES; do
         --quantum-selector coherent-joint-score \
         --coherent-max-candidates 64 \
         --coherent-simulator-method matrix_product_state \
-        --coherent-quantization-shift-bits "$QUANTIZATION_SHIFT_BITS" \
+        --coherent-quantization-shift-bits 0 \
         --coherent-mps-threads "$MPS_THREADS" \
         --seed "$seed" \
         --csv-out "$OUTDIR/qrrt_scene${scene}_kc${kc}.csv" || true
